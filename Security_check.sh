@@ -4,7 +4,18 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 NC='\033[0m'  # Reset color
 
+# Most checks below need root. Try sudo without a prompt first, then ask for the
+# password once (sudo -v caches it for the rest of the run). The prompt is only
+# shown to members of sudo/admin, so other users aren't asked for a password.
 echo ""
+if [[ $EUID -eq 0 ]] || sudo -n true 2>/dev/null \
+   || { id -nG | grep -qwE 'sudo|admin' && sudo -v 2>/dev/null; }; then
+    HAS_SUDO=1
+else
+    HAS_SUDO=0
+    echo -e "${RED}WARNING: no sudo access!${NC} Docker data will not be real, and ufw, fail2ban,"
+    echo -e "         password/key columns, process names and nginx hosts will be incomplete. ${RED}✗${NC}"
+fi
 echo ""
 echo -e "${ORANGE}=====================================${NC}"
 echo -e "${ORANGE}==== Basic security check script ====${NC}"
@@ -131,11 +142,13 @@ fi
 echo -e "${ORANGE}=====================================${NC}"
 echo -e "${ORANGE}========= User Access Table =========${NC}"
 echo -e "${ORANGE}=====================================${NC}"
-# Header
-printf "%-20s %-15s %-10s\n" "User" "Has Pass" "Keys"
-echo "--------------------------------------------"
 # Users with login shells
 users=$(getent passwd | awk -F: '$7 ~ /(bash|sh|zsh)/ { print $1 }')
+# First column fits the longest username (github-runner-* names run past 20)
+user_w=$(echo "$users" | awk '{ if (length($0) > w) w = length($0) } END { print (w < 4 ? 4 : w) }')
+# Header
+printf "%-${user_w}s  %-10s %s\n" "User" "Has Pass" "Keys"
+printf '%*s\n' $((user_w + 24)) '' | tr ' ' '-'
 
 for user in $users; do
     # Check if user has password (from shadow)
@@ -164,7 +177,8 @@ for user in $users; do
     fi
 
     # Print result
-    printf "%-20s %-15s %-10s\n" "$user" "$has_pass" "$has_keys"
+    # ✓/✗ are multibyte and printf pads by bytes, so pad that column by hand
+    printf "%-${user_w}s  %s          %s\n" "$user" "$has_pass" "$has_keys"
 
 done
 echo -e "${ORANGE}========================================${NC}"
@@ -234,7 +248,11 @@ if command -v docker >/dev/null 2>&1; then
  echo -e "${ORANGE}=======================================${NC}"
  # -F'\t' matters: the ports string contains ", " separators, so splitting on
  # plain whitespace truncates multi-port containers (mysql loses 33060/tcp).
- docker_out=$(docker ps --format "{{.Names}}\t{{.Image}}\t{{.Ports}}")
+ if [[ $HAS_SUDO -eq 1 ]]; then DOCKER="sudo docker"; else DOCKER="docker"; fi
+ if ! docker_out=$($DOCKER ps --format "{{.Names}}\t{{.Image}}\t{{.Ports}}" 2>&1); then
+     echo -e "${RED}WARNING:${NC} cannot query docker (no permission?): ${docker_out%%$'\n'*} ${RED}✗${NC}"
+     docker_out=""
+ else
  # Two passes: column widths come from the longest name and image, so the
  # ports column lines up however long an image reference is.
  echo "$docker_out" | awk -F'\t' '
@@ -257,6 +275,7 @@ if command -v docker >/dev/null 2>&1; then
                     name[i], img[i], (exposed ? "\033[0;31m" : ""), prt[i]
          }
      }'
+ fi
 
  if echo "$docker_out" | grep -qE '(0\.0\.0\.0|\[::\]):[0-9]+->'; then
      echo -e "${RED}WARNING:${NC} ports above in ${RED}red${NC} are published on all interfaces."
@@ -278,8 +297,8 @@ if command -v docker >/dev/null 2>&1; then
   printf "%-26s %-18s %s\n" "Container" "CPU" "Memory"
   echo "------------------------------------------------------------------"
   {
-   docker inspect --format 'L|{{.Name}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.CpuQuota}}|{{.HostConfig.CpuPeriod}}|{{.HostConfig.Memory}}' $(docker ps -q)
-   docker stats --no-stream --format 'S|{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
+   $DOCKER inspect --format 'L|{{.Name}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.CpuQuota}}|{{.HostConfig.CpuPeriod}}|{{.HostConfig.Memory}}' $($DOCKER ps -q)
+   $DOCKER stats --no-stream --format 'S|{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}'
   } 2>/dev/null | awk -F'|' -v ncpu="$host_cpus" "$AWK_SHADE"'
       $1 == "L" {
           name = $2; sub(/^\//, "", name)
